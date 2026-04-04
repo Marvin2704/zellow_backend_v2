@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+xgboost
+scikit-learn
+pandas
+numpy
+joblib
+ibm-cloudant
+requests
+python-multipart
