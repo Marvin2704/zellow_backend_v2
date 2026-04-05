@@ -15,6 +15,13 @@ import joblib
 import uuid
 import requests
 import base64 as _b64
+import smtplib
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from pydantic import BaseModel
+from typing import Optional
+import uuid, os
+from datetime import datetime
 from collections import Counter
 from datetime import datetime
 
@@ -394,3 +401,193 @@ def model_info():
             "r2":         round(config.get("r2", 0), 3),
         }
     return {"models": info, "total_cities": len(info)}
+
+
+# ═══════════════════════════════════════════════════════
+# TICKET SYSTEM - Add this to your main.py
+# ═══════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════
+# TICKET SYSTEM
+# ═══════════════════════════════════════════════════════
+
+class TicketCreate(BaseModel):
+    ticket_id:   str
+    category:    str
+    description: str
+    user_email:  str
+    user_name:   Optional[str] = "Anonymous"
+    status:      Optional[str] = "open"
+    created_at:  Optional[str] = None
+
+class TicketStatusUpdate(BaseModel):
+    status: str
+
+TICKETS_DB  = "zellow_tickets"
+ADMIN_EMAIL = "marvinpatel22@gnu.ac.in"
+SENDER_EMAIL = "patelmarvin052005@gmail.com"
+SENDER_PASS  = "Marvinpatel@27052004"
+
+async def ensure_tickets_db():
+    token = await get_cloudant_token()
+    requests.put(
+        f"{CLOUDANT_URL}/{TICKETS_DB}",
+        headers={"Authorization": f"Bearer {token}"}
+    )
+
+def send_ticket_email(ticket: dict):
+    try:
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = f"[Zellow Support] New Ticket {ticket['ticket_id']} - {ticket['category'].title()}"
+        msg["From"]    = f"Zellow Support <{SENDER_EMAIL}>"
+        msg["To"]      = ADMIN_EMAIL
+        msg["Reply-To"] = ticket.get("user_email", SENDER_EMAIL)
+
+        created = ticket.get("created_at", datetime.now().isoformat())
+        try:
+            dt = datetime.fromisoformat(created.replace("Z",""))
+            date_str = dt.strftime("%d %b %Y, %I:%M %p")
+        except:
+            date_str = created
+
+        html_body = f"""
+        <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:20px;">
+          <div style="background:linear-gradient(135deg,#7c3aed,#06b6d4);padding:24px;border-radius:12px 12px 0 0;">
+            <h1 style="color:#fff;margin:0;font-size:22px;">New Support Ticket</h1>
+          </div>
+          <div style="background:#f8faff;padding:24px;border:1px solid #e0e7ff;">
+            <table style="width:100%;border-collapse:collapse;">
+              <tr><td style="padding:10px 0;color:#64748b;font-size:12px;">TICKET ID</td>
+                  <td style="padding:10px 0;color:#7c3aed;font-weight:700;">{ticket['ticket_id']}</td></tr>
+              <tr><td style="padding:10px 0;color:#64748b;font-size:12px;">CATEGORY</td>
+                  <td style="padding:10px 0;">{ticket['category']}</td></tr>
+              <tr><td style="padding:10px 0;color:#64748b;font-size:12px;">USER</td>
+                  <td style="padding:10px 0;">{ticket.get('user_name','Anonymous')} ({ticket['user_email']})</td></tr>
+              <tr><td style="padding:10px 0;color:#64748b;font-size:12px;">DATE</td>
+                  <td style="padding:10px 0;">{date_str}</td></tr>
+            </table>
+            <div style="background:#fff;border:1px solid #e0e7ff;border-radius:8px;padding:16px;margin-top:12px;">
+              {ticket['description']}
+            </div>
+          </div>
+        </div>
+        """
+
+        msg.attach(MIMEText(html_body, "html"))
+
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+            server.login(SENDER_EMAIL, SENDER_PASS)
+            server.sendmail(SENDER_EMAIL, ADMIN_EMAIL, msg.as_string())
+
+        print(f"✅ Email sent for {ticket['ticket_id']}")
+        return True
+    except Exception as e:
+        print(f"❌ Email failed: {e}")
+        return False
+
+
+@app.post("/tickets")
+async def create_ticket(ticket: TicketCreate):
+    try:
+        await ensure_tickets_db()
+        token = await get_cloudant_token()
+
+        ticket_doc = {
+            "_id":        ticket.ticket_id,
+            "ticket_id":  ticket.ticket_id,
+            "category":   ticket.category,
+            "description": ticket.description,
+            "user_email": ticket.user_email,
+            "user_name":  ticket.user_name or "Anonymous",
+            "status":     ticket.status or "open",
+            "created_at": ticket.created_at or datetime.utcnow().isoformat(),
+            "type":       "support_ticket",
+        }
+
+        r = requests.post(
+            f"{CLOUDANT_URL}/{TICKETS_DB}",
+            json=ticket_doc,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            timeout=15,
+        )
+
+        # Send email notification
+        send_ticket_email(ticket_doc)
+
+        return {
+            "success":   True,
+            "ticket_id": ticket.ticket_id,
+            "message":   "Ticket created and admin notified"
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/tickets")
+async def get_tickets():
+    try:
+        await ensure_tickets_db()
+        token = await get_cloudant_token()
+        r = requests.get(
+            f"{CLOUDANT_URL}/{TICKETS_DB}/_all_docs?include_docs=true",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=15,
+        )
+        if r.status_code != 200:
+            return {"tickets": []}
+        docs = [
+            {k: v for k, v in row["doc"].items() if not k.startswith("_")}
+            for row in r.json().get("rows", [])
+            if not row["id"].startswith("_")
+        ]
+        docs.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+        return {"tickets": docs, "total": len(docs)}
+    except Exception as e:
+        return {"tickets": []}
+
+
+@app.patch("/tickets/{ticket_id}")
+async def update_ticket_status(ticket_id: str, update: TicketStatusUpdate):
+    try:
+        await ensure_tickets_db()
+        token = await get_cloudant_token()
+
+        # Find ticket by ticket_id
+        r = requests.get(
+            f"{CLOUDANT_URL}/{TICKETS_DB}/_all_docs?include_docs=true",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=15,
+        )
+        docs = [row["doc"] for row in r.json().get("rows", []) if not row["id"].startswith("_")]
+        ticket = next((d for d in docs if d.get("ticket_id") == ticket_id), None)
+
+        if not ticket:
+            raise HTTPException(status_code=404, detail="Ticket not found")
+
+        ticket["status"] = update.status
+        requests.put(
+            f"{CLOUDANT_URL}/{TICKETS_DB}/{ticket['_id']}",
+            json=ticket,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            timeout=15,
+        )
+        return {"success": True, "ticket_id": ticket_id, "status": update.status}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/admin/users")
+async def get_admin_users():
+    try:
+        all_docs = await fetch_all_docs()
+        user_map = {}
+        for d in all_docs:
+            email = d.get("user_email")
+            if email and email != "anonymous":
+                if email not in user_map:
+                    user_map[email] = {"email": email, "name": email.split("@")[0], "tickets": 0, "status": "active"}
+                user_map[email]["tickets"] = user_map[email].get("tickets", 0) + 1
+        return {"users": list(user_map.values()), "total": len(user_map)}
+    except Exception as e:
+        return {"users": []}
