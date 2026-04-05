@@ -5,6 +5,6 @@ scikit-learn
 pandas
 numpy
 joblib
-ibm-cloudant
+ibmcloudant
 requests
 python-multipart
